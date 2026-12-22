@@ -1,75 +1,265 @@
-import csv, hashlib, io, json, uuid
 from contextlib import asynccontextmanager
-from datetime import datetime, timezone
-from fastapi import FastAPI, File, HTTPException, UploadFile
-from fastapi.middleware.cors import CORSMiddleware
-from .db import connect, init_db
-from .schemas import normalize_event
-from .detection import detect
+from uuid import UUID
 
-def now(): return datetime.now(timezone.utc).isoformat()
-def uid(prefix): return prefix + uuid.uuid4().hex[:12]
+from fastapi import (
+    Depends,
+    FastAPI,
+    File,
+    HTTPException,
+    Query,
+    UploadFile,
+)
+from fastapi.middleware.cors import CORSMiddleware
+from sqlalchemy import func, select
+from sqlalchemy.orm import Session
+
+from app.config import get_settings
+from app.db import (
+    check_database_connection,
+    close_database,
+    get_db,
+    init_db,
+)
+from app.models import Incident, LogSource, SecurityEvent
+from app.services.detection_service import DetectionService
+from app.services.evidence_service import (
+    EvidenceError,
+    EvidenceService,
+)
+from app.services.log_ingestion_service import (
+    LogIngestionError,
+    LogIngestionService,
+)
+
+
+settings = get_settings()
+
+
 @asynccontextmanager
-async def lifespan(app):
+async def lifespan(app: FastAPI):
     init_db()
     yield
-app=FastAPI(title="ThreatLens API", version="0.1.0", lifespan=lifespan)
-app.add_middleware(CORSMiddleware, allow_origins=["http://localhost:5173","http://127.0.0.1:5173"], allow_methods=["GET","POST"], allow_headers=["*"])
-@app.get("/api/health")
-def health(): return {"status":"ok", "mode":"local-no-ai"}
-@app.post("/api/uploads")
-async def upload(file:UploadFile=File(...)):
-    data=await file.read(2_000_001)
-    if len(data)>2_000_000: raise HTTPException(413,"File exceeds 2 MB MVP limit")
-    name=file.filename or "unknown"
-    if not name.lower().endswith((".json",".csv")): raise HTTPException(415,"Only .json or .csv accepted")
+    close_database()
+
+
+app = FastAPI(
+    title=settings.app_name,
+    version=settings.app_version,
+    description="ThreatLens Security Investigation API",
+    lifespan=lifespan,
+)
+
+
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=settings.cors_origins,
+    allow_credentials=False,
+    allow_methods=["GET", "POST"],
+    allow_headers=["Content-Type"],
+)
+
+
+def valid_uuid(value: str) -> str:
     try:
-        decoded=data.decode("utf-8-sig")
-        if name.lower().endswith(".json"):
-            rows=json.loads(decoded)
-            if not isinstance(rows,list): raise ValueError("JSON root must be an array")
-        else: rows=list(csv.DictReader(io.StringIO(decoded)))
-        if not rows or len(rows)>5000: raise ValueError("Provide 1–5000 events")
-        events=[normalize_event(r,i+1) for i,r in enumerate(rows)]
-    except (UnicodeError,ValueError,csv.Error,json.JSONDecodeError) as exc: raise HTTPException(422,str(exc)) from exc
-    upload_id=uid("U")
-    for event in events: event["id"]=uid("EV")
-    findings=detect(events)
-    with connect() as db:
-        db.execute("INSERT INTO uploads VALUES(?,?,?,?,?)",(upload_id,name,hashlib.sha256(data).hexdigest(),len(events),now()))
-        db.executemany("INSERT INTO events VALUES(?,?,?,?,?,?,?)",[(e["id"],upload_id,e["timestamp"],e["username"],e["ip"],e["action"],json.dumps(e,sort_keys=True)) for e in events])
-        for f in findings:
-            incident_id=uid("INC")
-            db.execute("INSERT INTO incidents VALUES(?,?,?,?,?,?,?,?)",(incident_id,upload_id,f["title"],f["severity"],f["outcome"],f["confidence"],f["hypothesis"],f["rule_id"]))
-            for event_id in f["event_ids"]:
-                db.execute("INSERT INTO evidence VALUES(?,?,?,?)",(uid("E"),incident_id,event_id,f["note"]))
-            for action,detail in [("rule_match",f["rule_id"]),("evidence_link",f"Linked {len(f['event_ids'])} original events"),("claim_audit","Hypothesis marked unproven; attribution unknown")]:
-                db.execute("INSERT INTO steps(incident_id,action,detail,created_at) VALUES(?,?,?,?)",(incident_id,action,detail,now()))
-    return {"upload_id":upload_id,"sha256":hashlib.sha256(data).hexdigest(),"events":len(events),"incidents":len(findings)}
-@app.get("/api/dashboard")
-def dashboard():
-    with connect() as db:
-        events=db.execute("SELECT COUNT(*) n FROM events").fetchone()["n"]
-        incidents=db.execute("SELECT COUNT(*) n FROM incidents").fetchone()["n"]
-        uploads=db.execute("SELECT COUNT(*) n FROM uploads").fetchone()["n"]
-    return {"events":events,"incidents":incidents,"uploads":uploads,"mode":"local-no-ai"}
-@app.get("/api/events")
-def events(limit:int=100):
-    if not 1<=limit<=500: raise HTTPException(422,"limit must be 1–500")
-    with connect() as db: rows=db.execute("SELECT * FROM events ORDER BY ts DESC LIMIT ?",(limit,)).fetchall()
-    return [dict(r) for r in rows]
-@app.get("/api/incidents")
-def incidents():
-    with connect() as db: rows=db.execute("SELECT * FROM incidents ORDER BY rowid DESC").fetchall()
-    return [dict(r) for r in rows]
-@app.get("/api/incidents/{incident_id}")
-def incident(incident_id:str):
-    with connect() as db:
-        row=db.execute("SELECT * FROM incidents WHERE id=?",(incident_id,)).fetchone()
-        if row is None: raise HTTPException(404,"Incident not found")
-        evidence=db.execute("SELECT evidence.id, evidence.note, events.id event_id, events.ts, events.username, events.ip, events.action FROM evidence JOIN events ON events.id=evidence.event_id WHERE evidence.incident_id=? ORDER BY events.ts",(incident_id,)).fetchall()
-        steps=db.execute("SELECT action,detail,created_at FROM steps WHERE incident_id=? ORDER BY id",(incident_id,)).fetchall()
-        upload=db.execute("SELECT sha256,name FROM uploads WHERE id=?",(row["upload_id"],)).fetchone()
-    return {**dict(row),"evidence":[dict(e) for e in evidence],"steps":[dict(s) for s in steps],"source":dict(upload),"audit":{"supported_event_count":len(evidence),"hypothesis_verified":False,"unknowns":["Was activity authorized?","Is this source an approved test or VPN?"],"contradictions_checked":False}}
-@app.get("/api/incidents/{incident_id}/export")
-def export(incident_id:str): return incident(incident_id)
+        return str(UUID(value))
+    except ValueError as exc:
+        raise HTTPException(
+            status_code=422,
+            detail="Invalid UUID",
+        ) from exc
+
+
+@app.get("/")
+def root():
+    return {
+        "application": settings.app_name,
+        "version": settings.app_version,
+        "message": "ThreatLens API is running",
+    }
+
+
+@app.get("/api/v1/health")
+def health():
+    try:
+        connected = check_database_connection()
+    except Exception:
+        connected = False
+
+    return {
+        "status": "healthy" if connected else "degraded",
+        "application": settings.app_name,
+        "version": settings.app_version,
+        "database_connected": connected,
+    }
+
+
+@app.get("/api/v1/dashboard")
+def dashboard(db: Session = Depends(get_db)):
+    return {
+        "log_sources": db.scalar(
+            select(func.count()).select_from(LogSource)
+        ),
+        "security_events": db.scalar(
+            select(func.count()).select_from(SecurityEvent)
+        ),
+        "incidents": db.scalar(
+            select(func.count()).select_from(Incident)
+        ),
+        "open_incidents": db.scalar(
+            select(func.count())
+            .select_from(Incident)
+            .where(Incident.status == "open")
+        ),
+    }
+
+
+@app.post("/api/v1/logs/upload", status_code=201)
+async def upload_logs(
+    file: UploadFile = File(...),
+    db: Session = Depends(get_db),
+):
+    if not file.filename:
+        raise HTTPException(
+            status_code=400,
+            detail="Filename is required",
+        )
+
+    # Read one byte beyond the configured maximum
+    # so oversized uploads can be rejected.
+    content = await file.read(
+        settings.max_upload_size_bytes + 1
+    )
+
+    if len(content) > settings.max_upload_size_bytes:
+        raise HTTPException(
+            status_code=413,
+            detail="Upload exceeds size limit",
+        )
+
+    service = LogIngestionService(db)
+
+    try:
+        return service.ingest(file.filename, content)
+    except (LogIngestionError, EvidenceError) as exc:
+        raise HTTPException(
+            status_code=400,
+            detail=str(exc),
+        ) from exc
+
+
+@app.get("/api/v1/logs")
+def list_log_sources(
+    limit: int = Query(default=50, ge=1, le=200),
+    db: Session = Depends(get_db),
+):
+    sources = db.scalars(
+        select(LogSource)
+        .order_by(LogSource.imported_at.desc())
+        .limit(limit)
+    ).all()
+
+    return [
+        {
+            "id": source.id,
+            "filename": source.filename,
+            "sha256_hash": source.sha256_hash,
+            "file_size_bytes": source.file_size_bytes,
+            "imported_at": source.imported_at,
+        }
+        for source in sources
+    ]
+
+
+@app.get("/api/v1/events")
+def list_events(
+    limit: int = Query(default=50, ge=1, le=200),
+    db: Session = Depends(get_db),
+):
+    events = db.scalars(
+        select(SecurityEvent)
+        .order_by(SecurityEvent.timestamp.desc())
+        .limit(limit)
+    ).all()
+
+    return [
+        {
+            "id": event.id,
+            "source_id": event.source_id,
+            "timestamp": event.timestamp,
+            "event_type": event.event_type,
+            "action": event.action,
+            # Identifiers and raw_data are omitted
+            # until authorization is implemented.
+        }
+        for event in events
+    ]
+
+
+@app.get("/api/v1/evidence/{source_id}/verify")
+def verify_evidence(
+    source_id: str,
+    db: Session = Depends(get_db),
+):
+    service = EvidenceService(db)
+
+    try:
+        return service.verify_source(
+            valid_uuid(source_id)
+        )
+    except EvidenceError as exc:
+        raise HTTPException(
+            status_code=404,
+            detail=str(exc),
+        ) from exc
+
+
+@app.post("/api/v1/detections/run")
+def run_detections(
+    db: Session = Depends(get_db),
+):
+    return DetectionService(db).create_incidents()
+
+
+@app.get("/api/v1/incidents")
+def list_incidents(
+    limit: int = Query(default=50, ge=1, le=200),
+    db: Session = Depends(get_db),
+):
+    incidents = db.scalars(
+        select(Incident)
+        .order_by(Incident.created_at.desc())
+        .limit(limit)
+    ).all()
+
+    return [
+        {
+            "id": incident.id,
+            "title": incident.title,
+            "description": incident.description,
+            "severity": incident.severity,
+            "status": incident.status,
+            "detection_rule_id": incident.detection_rule_id,
+            "created_at": incident.created_at,
+        }
+        for incident in incidents
+    ]
+
+
+@app.get("/api/v1/incidents/{incident_id}/evidence")
+def incident_evidence(
+    incident_id: str,
+    db: Session = Depends(get_db),
+):
+    normalized_id = valid_uuid(incident_id)
+
+    incident = db.get(Incident, normalized_id)
+
+    if incident is None:
+        raise HTTPException(
+            status_code=404,
+            detail="Incident not found",
+        )
+
+    return EvidenceService(db).get_incident_evidence(
+        normalized_id
+    )
