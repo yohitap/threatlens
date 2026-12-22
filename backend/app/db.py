@@ -31,6 +31,7 @@ def get_engine() -> Engine:
     PostgreSQL can be configured through DATABASE_URL.
     """
     settings = get_settings()
+    settings.prepare_directories()
 
     connect_args = {}
 
@@ -106,6 +107,8 @@ def init_db() -> None:
     """
     settings = get_settings()
     settings.prepare_directories()
+
+    import app.models
 
     # Import model classes before creating tables.
     # Uncomment after File 3 is implemented:
