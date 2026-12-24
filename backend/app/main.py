@@ -10,6 +10,7 @@ from fastapi import (
     UploadFile,
 )
 from fastapi.middleware.cors import CORSMiddleware
+from app.routers.investigations import router as investigations_router
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
@@ -263,3 +264,4 @@ def incident_evidence(
     return EvidenceService(db).get_incident_evidence(
         normalized_id
     )
+app.include_router(investigations_router)
