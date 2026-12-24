@@ -1,3 +1,20 @@
+"""
+ThreatLens FastAPI Application
+
+Features:
+- Database initialization
+- Health monitoring
+- Dashboard statistics
+- CSV/JSON log ingestion
+- Security event retrieval
+- Evidence integrity verification
+- Brute-force detection
+- Incident management
+- Investigation creation
+- Investigation self-audit
+- Investigation replay
+"""
+
 from contextlib import asynccontextmanager
 from uuid import UUID
 
@@ -10,46 +27,85 @@ from fastapi import (
     UploadFile,
 )
 from fastapi.middleware.cors import CORSMiddleware
-from app.routers.investigations import router as investigations_router
+
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
 from app.config import get_settings
+
 from app.db import (
     check_database_connection,
     close_database,
     get_db,
     init_db,
 )
-from app.models import Incident, LogSource, SecurityEvent
+
+from app.models import (
+    Incident,
+    LogSource,
+    SecurityEvent,
+)
+
 from app.services.detection_service import DetectionService
+
 from app.services.evidence_service import (
     EvidenceError,
     EvidenceService,
 )
+
 from app.services.log_ingestion_service import (
     LogIngestionError,
     LogIngestionService,
 )
 
+# Investigation, self-audit, and replay routes
+from app.routers.investigations import (
+    router as investigations_router,
+)
+
+
+# =========================================================
+# Application configuration
+# =========================================================
 
 settings = get_settings()
 
 
+# =========================================================
+# Application lifespan
+# =========================================================
+
 @asynccontextmanager
 async def lifespan(app: FastAPI):
+    """
+    Initialize database on startup and dispose
+    of connections during shutdown.
+    """
     init_db()
+
     yield
+
     close_database()
 
+
+# =========================================================
+# FastAPI application
+# =========================================================
 
 app = FastAPI(
     title=settings.app_name,
     version=settings.app_version,
-    description="ThreatLens Security Investigation API",
+    description=(
+        "ThreatLens - Evidence-driven, privacy-first "
+        "cybersecurity investigation platform"
+    ),
     lifespan=lifespan,
 )
 
+
+# =========================================================
+# CORS middleware
+# =========================================================
 
 app.add_middleware(
     CORSMiddleware,
@@ -60,9 +116,17 @@ app.add_middleware(
 )
 
 
+# =========================================================
+# Utility functions
+# =========================================================
+
 def valid_uuid(value: str) -> str:
+    """
+    Validate and normalize a UUID.
+    """
     try:
         return str(UUID(value))
+
     except ValueError as exc:
         raise HTTPException(
             status_code=422,
@@ -70,7 +134,11 @@ def valid_uuid(value: str) -> str:
         ) from exc
 
 
-@app.get("/")
+# =========================================================
+# Root endpoint
+# =========================================================
+
+@app.get("/", tags=["General"])
 def root():
     return {
         "application": settings.app_name,
@@ -79,54 +147,89 @@ def root():
     }
 
 
-@app.get("/api/v1/health")
+# =========================================================
+# Health endpoint
+# =========================================================
+
+@app.get("/api/v1/health", tags=["General"])
 def health():
     try:
         connected = check_database_connection()
+
     except Exception:
         connected = False
 
     return {
-        "status": "healthy" if connected else "degraded",
+        "status": (
+            "healthy"
+            if connected
+            else "degraded"
+        ),
         "application": settings.app_name,
         "version": settings.app_version,
         "database_connected": connected,
     }
 
 
-@app.get("/api/v1/dashboard")
-def dashboard(db: Session = Depends(get_db)):
+# =========================================================
+# Dashboard endpoint
+# =========================================================
+
+@app.get("/api/v1/dashboard", tags=["Dashboard"])
+def dashboard(
+    db: Session = Depends(get_db),
+):
+    total_sources = db.scalar(
+        select(func.count()).select_from(LogSource)
+    )
+
+    total_events = db.scalar(
+        select(func.count()).select_from(SecurityEvent)
+    )
+
+    total_incidents = db.scalar(
+        select(func.count()).select_from(Incident)
+    )
+
+    open_incidents = db.scalar(
+        select(func.count())
+        .select_from(Incident)
+        .where(Incident.status == "open")
+    )
+
     return {
-        "log_sources": db.scalar(
-            select(func.count()).select_from(LogSource)
-        ),
-        "security_events": db.scalar(
-            select(func.count()).select_from(SecurityEvent)
-        ),
-        "incidents": db.scalar(
-            select(func.count()).select_from(Incident)
-        ),
-        "open_incidents": db.scalar(
-            select(func.count())
-            .select_from(Incident)
-            .where(Incident.status == "open")
-        ),
+        "log_sources": total_sources,
+        "security_events": total_events,
+        "incidents": total_incidents,
+        "open_incidents": open_incidents,
     }
 
 
-@app.post("/api/v1/logs/upload", status_code=201)
+# =========================================================
+# Log ingestion endpoint
+# =========================================================
+
+@app.post(
+    "/api/v1/logs/upload",
+    status_code=201,
+    tags=["Log Ingestion"],
+)
 async def upload_logs(
     file: UploadFile = File(...),
     db: Session = Depends(get_db),
 ):
+    """
+    Upload CSV or JSON security logs.
+
+    Original bytes are preserved, hashed,
+    and linked to normalized security events.
+    """
     if not file.filename:
         raise HTTPException(
             status_code=400,
             detail="Filename is required",
         )
 
-    # Read one byte beyond the configured maximum
-    # so oversized uploads can be rejected.
     content = await file.read(
         settings.max_upload_size_bytes + 1
     )
@@ -140,7 +243,13 @@ async def upload_logs(
     service = LogIngestionService(db)
 
     try:
-        return service.ingest(file.filename, content)
+        result = service.ingest(
+            filename=file.filename,
+            content=content,
+        )
+
+        return result
+
     except (LogIngestionError, EvidenceError) as exc:
         raise HTTPException(
             status_code=400,
@@ -148,9 +257,20 @@ async def upload_logs(
         ) from exc
 
 
-@app.get("/api/v1/logs")
+# =========================================================
+# List uploaded log sources
+# =========================================================
+
+@app.get(
+    "/api/v1/logs",
+    tags=["Log Ingestion"],
+)
 def list_log_sources(
-    limit: int = Query(default=50, ge=1, le=200),
+    limit: int = Query(
+        default=50,
+        ge=1,
+        le=200,
+    ),
     db: Session = Depends(get_db),
 ):
     sources = db.scalars(
@@ -163,6 +283,7 @@ def list_log_sources(
         {
             "id": source.id,
             "filename": source.filename,
+            "file_format": source.file_format,
             "sha256_hash": source.sha256_hash,
             "file_size_bytes": source.file_size_bytes,
             "imported_at": source.imported_at,
@@ -171,11 +292,28 @@ def list_log_sources(
     ]
 
 
-@app.get("/api/v1/events")
+# =========================================================
+# Security events endpoint
+# =========================================================
+
+@app.get(
+    "/api/v1/events",
+    tags=["Security Events"],
+)
 def list_events(
-    limit: int = Query(default=50, ge=1, le=200),
+    limit: int = Query(
+        default=50,
+        ge=1,
+        le=200,
+    ),
     db: Session = Depends(get_db),
 ):
+    """
+    Return security events without raw log data.
+
+    Detailed identifiers and raw evidence will
+    require authorization in a later module.
+    """
     events = db.scalars(
         select(SecurityEvent)
         .order_by(SecurityEvent.timestamp.desc())
@@ -189,14 +327,19 @@ def list_events(
             "timestamp": event.timestamp,
             "event_type": event.event_type,
             "action": event.action,
-            # Identifiers and raw_data are omitted
-            # until authorization is implemented.
         }
         for event in events
     ]
 
 
-@app.get("/api/v1/evidence/{source_id}/verify")
+# =========================================================
+# Evidence integrity verification
+# =========================================================
+
+@app.get(
+    "/api/v1/evidence/{source_id}/verify",
+    tags=["Evidence"],
+)
 def verify_evidence(
     source_id: str,
     db: Session = Depends(get_db),
@@ -207,6 +350,7 @@ def verify_evidence(
         return service.verify_source(
             valid_uuid(source_id)
         )
+
     except EvidenceError as exc:
         raise HTTPException(
             status_code=404,
@@ -214,16 +358,42 @@ def verify_evidence(
         ) from exc
 
 
-@app.post("/api/v1/detections/run")
+# =========================================================
+# Detection engine
+# =========================================================
+
+@app.post(
+    "/api/v1/detections/run",
+    tags=["Detection"],
+)
 def run_detections(
     db: Session = Depends(get_db),
 ):
-    return DetectionService(db).create_incidents()
+    """
+    Run deterministic security detection rules.
+
+    Current rule:
+    TL-AUTH-001 - Repeated failed authentications.
+    """
+    service = DetectionService(db)
+
+    return service.create_incidents()
 
 
-@app.get("/api/v1/incidents")
+# =========================================================
+# Incident listing
+# =========================================================
+
+@app.get(
+    "/api/v1/incidents",
+    tags=["Incidents"],
+)
 def list_incidents(
-    limit: int = Query(default=50, ge=1, le=200),
+    limit: int = Query(
+        default=50,
+        ge=1,
+        le=200,
+    ),
     db: Session = Depends(get_db),
 ):
     incidents = db.scalars(
@@ -239,21 +409,33 @@ def list_incidents(
             "description": incident.description,
             "severity": incident.severity,
             "status": incident.status,
-            "detection_rule_id": incident.detection_rule_id,
+            "detection_rule_id": (
+                incident.detection_rule_id
+            ),
             "created_at": incident.created_at,
         }
         for incident in incidents
     ]
 
 
-@app.get("/api/v1/incidents/{incident_id}/evidence")
+# =========================================================
+# Incident evidence endpoint
+# =========================================================
+
+@app.get(
+    "/api/v1/incidents/{incident_id}/evidence",
+    tags=["Evidence"],
+)
 def incident_evidence(
     incident_id: str,
     db: Session = Depends(get_db),
 ):
     normalized_id = valid_uuid(incident_id)
 
-    incident = db.get(Incident, normalized_id)
+    incident = db.get(
+        Incident,
+        normalized_id,
+    )
 
     if incident is None:
         raise HTTPException(
@@ -261,7 +443,22 @@ def incident_evidence(
             detail="Incident not found",
         )
 
-    return EvidenceService(db).get_incident_evidence(
+    service = EvidenceService(db)
+
+    return service.get_incident_evidence(
         normalized_id
     )
+
+
+# =========================================================
+# Investigation router
+# =========================================================
+
+# Adds:
+#
+# POST /api/v1/investigations/incidents/{incident_id}
+# GET  /api/v1/investigations/{investigation_id}
+# GET  /api/v1/investigations/{investigation_id}/audit
+# GET  /api/v1/investigations/{investigation_id}/replay
+
 app.include_router(investigations_router)
